@@ -89,3 +89,61 @@ def verify():
             return {"valid": False, "broken_at": id_}
         prev = h
     return {"valid": True}
+
+db.execute("CREATE TABLE IF NOT EXISTS services (id TEXT PRIMARY KEY, merchant TEXT, name TEXT, list_price REAL, floor REAL)")
+
+class Service(BaseModel):
+    id: str
+    merchant: str
+    name: str
+    list_price: float
+    floor: float
+
+class Negotiation(BaseModel):
+    agent_id: str
+    api_key: str
+    service_id: str
+    max_price: float
+
+@app.post("/services")
+def add_service(s: Service):
+    db.execute("INSERT OR REPLACE INTO services VALUES (?,?,?,?,?)",
+               (s.id, s.merchant, s.name, s.list_price, s.floor))
+    db.commit()
+    log({"event": "service_listed", "service": s.id, "merchant": s.merchant, "list_price": s.list_price})
+    return {"ok": True}
+
+@app.post("/negotiate")
+def negotiate(n: Negotiation):
+    agent = db.execute("SELECT api_key FROM agents WHERE id=?", (n.agent_id,)).fetchone()
+    if not agent or not hmac.compare_digest(agent[0], n.api_key):
+        log({"event": "negotiation", "agent": n.agent_id, "result": "blocked", "reason": "unknown agent or wrong key"})
+        return {"result": "blocked", "reason": "unknown agent or wrong key"}
+
+    svc = db.execute("SELECT merchant, list_price, floor FROM services WHERE id=?", (n.service_id,)).fetchone()
+    if not svc:
+        return {"result": "failed", "reason": "service not found"}
+    merchant, list_price, floor = svc
+
+    if n.max_price < floor:
+        log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id, "result": "no_deal",
+             "reason": "buyer maximum is below seller minimum"})
+        return {"result": "no_deal", "reason": "buyer maximum is below seller minimum"}
+
+    rounds = 5
+    start = n.max_price * 0.5
+    price = None
+    for r in range(1, rounds + 1):
+        t = r / rounds
+        seller_offer = round(list_price - (list_price - floor) * t, 2)
+        buyer_offer = round(start + (n.max_price - start) * t, 2)
+        log({"event": "negotiation_round", "agent": n.agent_id, "service": n.service_id,
+             "round": r, "seller_offer": seller_offer, "buyer_offer": buyer_offer})
+        if buyer_offer >= seller_offer:
+            price = round((buyer_offer + seller_offer) / 2, 2)
+            break
+
+    log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id,
+         "result": "deal", "price": price})
+    payment = pay(Payment(agent_id=n.agent_id, api_key=n.api_key, merchant=merchant, amount=price))
+    return {"result": "deal", "price": price, "payment": payment}
