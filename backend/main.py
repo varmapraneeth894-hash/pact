@@ -147,3 +147,31 @@ def negotiate(n: Negotiation):
          "result": "deal", "price": price})
     payment = pay(Payment(agent_id=n.agent_id, api_key=n.api_key, merchant=merchant, amount=price))
     return {"result": "deal", "price": price, "payment": payment}
+
+@app.get("/alerts")
+def alerts():
+    rows = db.execute("SELECT ts, data FROM ledger ORDER BY id").fetchall()
+    found = []
+    recent = {}
+    for ts, data in rows:
+        e = json.loads(data)
+        if e.get("event") != "payment_attempt":
+            continue
+        agent = e.get("agent")
+        reason = e.get("reason")
+        if reason == "unknown agent or wrong key":
+            found.append({"agent": agent, "type": "bad_credentials",
+                          "detail": "payment attempted with a wrong key or unknown agent"})
+        elif reason == "merchant not allowed":
+            found.append({"agent": agent, "type": "unlisted_merchant",
+                          "detail": "tried to pay " + str(e.get("merchant")) + ", which is not on the allowlist"})
+        elif reason == "over budget":
+            found.append({"agent": agent, "type": "over_budget",
+                          "detail": "tried to spend more than the box has left"})
+        times = recent.setdefault(agent, [])
+        times.append(ts)
+        times[:] = [t for t in times if ts - t <= 60]
+        if len(times) == 5:
+            found.append({"agent": agent, "type": "high_frequency",
+                          "detail": "5 payment attempts within 60 seconds"})
+    return {"count": len(found), "alerts": found}
