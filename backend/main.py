@@ -1,12 +1,22 @@
 import hashlib, hmac, json, secrets, sqlite3, time
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 db = sqlite3.connect("pact.db", check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS boxes (id TEXT PRIMARY KEY, budget REAL, spent REAL, merchants TEXT, approval_above REAL)")
 db.execute("CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, box_id TEXT, api_key TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS services (id TEXT PRIMARY KEY, merchant TEXT, name TEXT, list_price REAL, floor REAL)")
 db.execute("CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, data TEXT, prev_hash TEXT, hash TEXT)")
+
 
 def log(event: dict):
     row = db.execute("SELECT hash FROM ledger ORDER BY id DESC LIMIT 1").fetchone()
@@ -16,21 +26,40 @@ def log(event: dict):
     db.execute("INSERT INTO ledger (ts, data, prev_hash, hash) VALUES (?,?,?,?)", (time.time(), data, prev, h))
     db.commit()
 
+
 class Box(BaseModel):
     id: str
     budget: float
     merchants: list[str]
     approval_above: float
 
+
 class Agent(BaseModel):
     id: str
     box_id: str
+
 
 class Payment(BaseModel):
     agent_id: str
     api_key: str
     merchant: str
     amount: float
+
+
+class Service(BaseModel):
+    id: str
+    merchant: str
+    name: str
+    list_price: float
+    floor: float
+
+
+class Negotiation(BaseModel):
+    agent_id: str
+    api_key: str
+    service_id: str
+    max_price: float
+
 
 @app.post("/boxes")
 def create_box(b: Box):
@@ -39,6 +68,7 @@ def create_box(b: Box):
     db.commit()
     log({"event": "box_created", "box": b.id, "budget": b.budget})
     return {"ok": True}
+
 
 @app.post("/agents")
 def register_agent(a: Agent):
@@ -50,6 +80,7 @@ def register_agent(a: Agent):
     db.commit()
     log({"event": "agent_registered", "agent": a.id, "box": a.box_id})
     return {"ok": True, "agent_id": a.id, "api_key": key}
+
 
 @app.post("/pay")
 def pay(p: Payment):
@@ -77,33 +108,6 @@ def pay(p: Payment):
          "amount": p.amount, "decision": decision, "reason": reason})
     return {"decision": decision, "reason": reason}
 
-@app.get("/ledger")
-def ledger():
-    return db.execute("SELECT id, data, hash FROM ledger").fetchall()
-
-@app.get("/verify")
-def verify():
-    prev = "GENESIS"
-    for id_, data, ph, h in db.execute("SELECT id, data, prev_hash, hash FROM ledger"):
-        if ph != prev or hashlib.sha256((prev + data).encode()).hexdigest() != h:
-            return {"valid": False, "broken_at": id_}
-        prev = h
-    return {"valid": True}
-
-db.execute("CREATE TABLE IF NOT EXISTS services (id TEXT PRIMARY KEY, merchant TEXT, name TEXT, list_price REAL, floor REAL)")
-
-class Service(BaseModel):
-    id: str
-    merchant: str
-    name: str
-    list_price: float
-    floor: float
-
-class Negotiation(BaseModel):
-    agent_id: str
-    api_key: str
-    service_id: str
-    max_price: float
 
 @app.post("/services")
 def add_service(s: Service):
@@ -113,11 +117,13 @@ def add_service(s: Service):
     log({"event": "service_listed", "service": s.id, "merchant": s.merchant, "list_price": s.list_price})
     return {"ok": True}
 
+
 @app.post("/negotiate")
 def negotiate(n: Negotiation):
     agent = db.execute("SELECT api_key FROM agents WHERE id=?", (n.agent_id,)).fetchone()
     if not agent or not hmac.compare_digest(agent[0], n.api_key):
-        log({"event": "negotiation", "agent": n.agent_id, "result": "blocked", "reason": "unknown agent or wrong key"})
+        log({"event": "negotiation", "agent": n.agent_id, "result": "blocked",
+             "reason": "unknown agent or wrong key"})
         return {"result": "blocked", "reason": "unknown agent or wrong key"}
 
     svc = db.execute("SELECT merchant, list_price, floor FROM services WHERE id=?", (n.service_id,)).fetchone()
@@ -147,6 +153,22 @@ def negotiate(n: Negotiation):
          "result": "deal", "price": price})
     payment = pay(Payment(agent_id=n.agent_id, api_key=n.api_key, merchant=merchant, amount=price))
     return {"result": "deal", "price": price, "payment": payment}
+
+
+@app.get("/ledger")
+def ledger():
+    return db.execute("SELECT id, data, hash FROM ledger").fetchall()
+
+
+@app.get("/verify")
+def verify():
+    prev = "GENESIS"
+    for id_, data, ph, h in db.execute("SELECT id, data, prev_hash, hash FROM ledger"):
+        if ph != prev or hashlib.sha256((prev + data).encode()).hexdigest() != h:
+            return {"valid": False, "broken_at": id_}
+        prev = h
+    return {"valid": True}
+
 
 @app.get("/alerts")
 def alerts():
