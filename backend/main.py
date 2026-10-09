@@ -6,7 +6,7 @@ from pydantic import BaseModel
 app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -85,6 +85,20 @@ def register_agent(a: Agent):
     db.commit()
     log({"event": "agent_registered", "agent": a.id, "box": a.box_id})
     return {"ok": True, "agent_id": a.id, "api_key": key}
+
+
+@app.post("/demo/setup")
+def demo_setup():
+    db.execute("INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)", ("cab-trip", 500, 0, "shop_a", 280))
+    key = secrets.token_hex(16)
+    db.execute("INSERT OR REPLACE INTO agents VALUES (?,?,?)", ("agent-1", "cab-trip", key))
+    db.execute("INSERT OR REPLACE INTO services VALUES (?,?,?,?,?)", ("cab-1", "shop_a", "Airport cab", 400, 250))
+    db.commit()
+    log({"event": "box_created", "box": "cab-trip", "budget": 500})
+    log({"event": "agent_registered", "agent": "agent-1", "box": "cab-trip"})
+    log({"event": "service_listed", "service": "cab-1", "merchant": "shop_a", "list_price": 400})
+    return {"agent_id": "agent-1", "api_key": key, "box_id": "cab-trip", "budget": 500,
+            "service_id": "cab-1", "service_name": "Airport cab", "list_price": 400}
 
 
 @app.post("/pay")
@@ -175,27 +189,29 @@ def negotiate(n: Negotiation):
     if not agent or not hmac.compare_digest(agent[0], n.api_key):
         log({"event": "negotiation", "agent": n.agent_id, "result": "blocked",
              "reason": "unknown agent or wrong key"})
-        return {"result": "blocked", "reason": "unknown agent or wrong key"}
+        return {"result": "blocked", "reason": "unknown agent or wrong key", "rounds": []}
 
     svc = db.execute("SELECT merchant, list_price, floor FROM services WHERE id=?", (n.service_id,)).fetchone()
     if not svc:
-        return {"result": "failed", "reason": "service not found"}
+        return {"result": "failed", "reason": "service not found", "rounds": []}
     merchant, list_price, floor = svc
 
     if n.max_price < floor:
         log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id, "result": "no_deal",
              "reason": "buyer maximum is below seller minimum"})
-        return {"result": "no_deal", "reason": "buyer maximum is below seller minimum"}
+        return {"result": "no_deal", "reason": "buyer maximum is below seller minimum", "rounds": []}
 
     rounds = 5
     start = n.max_price * 0.5
     price = None
+    rounds_log = []
     for r in range(1, rounds + 1):
         t = r / rounds
         seller_offer = round(list_price - (list_price - floor) * t, 2)
         buyer_offer = round(start + (n.max_price - start) * t, 2)
         log({"event": "negotiation_round", "agent": n.agent_id, "service": n.service_id,
              "round": r, "seller_offer": seller_offer, "buyer_offer": buyer_offer})
+        rounds_log.append({"round": r, "seller_offer": seller_offer, "buyer_offer": buyer_offer})
         if buyer_offer >= seller_offer:
             price = round((buyer_offer + seller_offer) / 2, 2)
             break
@@ -203,7 +219,7 @@ def negotiate(n: Negotiation):
     log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id,
          "result": "deal", "price": price})
     payment = pay(Payment(agent_id=n.agent_id, api_key=n.api_key, merchant=merchant, amount=price))
-    return {"result": "deal", "price": price, "payment": payment}
+    return {"result": "deal", "price": price, "payment": payment, "rounds": rounds_log}
 
 
 @app.get("/ledger")
