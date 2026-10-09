@@ -15,8 +15,13 @@ db = sqlite3.connect("pact.db", check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS boxes (id TEXT PRIMARY KEY, budget REAL, spent REAL, merchants TEXT, approval_above REAL)")
 db.execute("CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, box_id TEXT, api_key TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS services (id TEXT PRIMARY KEY, merchant TEXT, name TEXT, list_price REAL, floor REAL)")
+try:
+    db.execute("ALTER TABLE services ADD COLUMN strategy TEXT DEFAULT 'steady'")
+except sqlite3.OperationalError:
+    pass
 db.execute("CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT, box_id TEXT, merchant TEXT, amount REAL, status TEXT, ts REAL)")
 db.execute("CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, data TEXT, prev_hash TEXT, hash TEXT)")
+db.commit()
 
 
 def log(event: dict):
@@ -53,6 +58,7 @@ class Service(BaseModel):
     name: str
     list_price: float
     floor: float
+    strategy: str = "steady"
 
 
 class Negotiation(BaseModel):
@@ -92,7 +98,9 @@ def demo_setup():
     db.execute("INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)", ("cab-trip", 500, 0, "shop_a", 280))
     key = secrets.token_hex(16)
     db.execute("INSERT OR REPLACE INTO agents VALUES (?,?,?)", ("agent-1", "cab-trip", key))
-    db.execute("INSERT OR REPLACE INTO services VALUES (?,?,?,?,?)", ("cab-1", "shop_a", "Airport cab", 400, 250))
+    db.execute(
+        "INSERT OR REPLACE INTO services (id, merchant, name, list_price, floor, strategy) VALUES (?,?,?,?,?,?)",
+        ("cab-1", "shop_a", "Airport cab", 400, 250, "steady"))
     db.commit()
     log({"event": "box_created", "box": "cab-trip", "budget": 500})
     log({"event": "agent_registered", "agent": "agent-1", "box": "cab-trip"})
@@ -176,11 +184,24 @@ def decide(approval_id: int, d: Decision):
 
 @app.post("/services")
 def add_service(s: Service):
-    db.execute("INSERT OR REPLACE INTO services VALUES (?,?,?,?,?)",
-               (s.id, s.merchant, s.name, s.list_price, s.floor))
+    if s.floor > s.list_price:
+        return {"ok": False, "reason": "minimum price cannot be above the listed price"}
+    if s.strategy not in ("steady", "stubborn", "flexible"):
+        return {"ok": False, "reason": "unknown strategy"}
+    db.execute(
+        "INSERT OR REPLACE INTO services (id, merchant, name, list_price, floor, strategy) VALUES (?,?,?,?,?,?)",
+        (s.id, s.merchant, s.name, s.list_price, s.floor, s.strategy))
     db.commit()
-    log({"event": "service_listed", "service": s.id, "merchant": s.merchant, "list_price": s.list_price})
+    log({"event": "service_listed", "service": s.id, "merchant": s.merchant,
+         "list_price": s.list_price, "strategy": s.strategy})
     return {"ok": True}
+
+
+@app.get("/services")
+def list_services():
+    rows = db.execute("SELECT id, merchant, name, list_price, strategy FROM services").fetchall()
+    return [{"id": r[0], "merchant": r[1], "name": r[2], "list_price": r[3],
+             "strategy": r[4] or "steady"} for r in rows]
 
 
 @app.post("/negotiate")
@@ -191,15 +212,18 @@ def negotiate(n: Negotiation):
              "reason": "unknown agent or wrong key"})
         return {"result": "blocked", "reason": "unknown agent or wrong key", "rounds": []}
 
-    svc = db.execute("SELECT merchant, list_price, floor FROM services WHERE id=?", (n.service_id,)).fetchone()
+    svc = db.execute(
+        "SELECT merchant, list_price, floor, strategy FROM services WHERE id=?", (n.service_id,)).fetchone()
     if not svc:
         return {"result": "failed", "reason": "service not found", "rounds": []}
-    merchant, list_price, floor = svc
+    merchant, list_price, floor, strategy = svc
+    strategy = strategy or "steady"
 
     if n.max_price < floor:
         log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id, "result": "no_deal",
              "reason": "buyer maximum is below seller minimum"})
-        return {"result": "no_deal", "reason": "buyer maximum is below seller minimum", "rounds": []}
+        return {"result": "no_deal", "reason": "buyer maximum is below seller minimum",
+                "rounds": [], "strategy": strategy}
 
     rounds = 5
     start = n.max_price * 0.5
@@ -207,19 +231,32 @@ def negotiate(n: Negotiation):
     rounds_log = []
     for r in range(1, rounds + 1):
         t = r / rounds
-        seller_offer = round(list_price - (list_price - floor) * t, 2)
+        if strategy == "stubborn":
+            st = t * t
+        elif strategy == "flexible":
+            st = t ** 0.5
+        else:
+            st = t
+        seller_offer = round(list_price - (list_price - floor) * st, 2)
         buyer_offer = round(start + (n.max_price - start) * t, 2)
         log({"event": "negotiation_round", "agent": n.agent_id, "service": n.service_id,
              "round": r, "seller_offer": seller_offer, "buyer_offer": buyer_offer})
         rounds_log.append({"round": r, "seller_offer": seller_offer, "buyer_offer": buyer_offer})
         if buyer_offer >= seller_offer:
-            price = round((buyer_offer + seller_offer) / 2, 2)
+            price = round(min((buyer_offer + seller_offer) / 2, list_price), 2)
             break
+
+    if price is None:
+        log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id,
+             "result": "no_deal", "reason": "no agreement within 5 rounds"})
+        return {"result": "no_deal", "reason": "no agreement within 5 rounds",
+                "rounds": rounds_log, "strategy": strategy}
 
     log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id,
          "result": "deal", "price": price})
     payment = pay(Payment(agent_id=n.agent_id, api_key=n.api_key, merchant=merchant, amount=price))
-    return {"result": "deal", "price": price, "payment": payment, "rounds": rounds_log}
+    return {"result": "deal", "price": price, "payment": payment,
+            "rounds": rounds_log, "strategy": strategy}
 
 
 @app.get("/ledger")
@@ -263,4 +300,4 @@ def alerts():
         if len(times) == 5:
             found.append({"agent": agent, "type": "high_frequency",
                           "detail": "5 payment attempts within 60 seconds"})
-    return {"count": len(found), "alerts": found}
+    return {"count": len(found), "alerts": found}                   
