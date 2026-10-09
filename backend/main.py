@@ -72,6 +72,12 @@ class Decision(BaseModel):
     approve: bool
 
 
+class DemoSetup(BaseModel):
+    budget: float = 500
+    approval_above: float = 280
+    merchants: list[str] = ["shop_a"]
+
+
 @app.post("/boxes")
 def create_box(b: Box):
     db.execute("INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)",
@@ -79,6 +85,17 @@ def create_box(b: Box):
     db.commit()
     log({"event": "box_created", "box": b.id, "budget": b.budget})
     return {"ok": True}
+
+
+@app.get("/boxes/{box_id}")
+def get_box(box_id: str):
+    row = db.execute(
+        "SELECT id, budget, spent, merchants, approval_above FROM boxes WHERE id=?", (box_id,)).fetchone()
+    if not row:
+        return {"ok": False, "reason": "box not found"}
+    return {"ok": True, "id": row[0], "budget": row[1], "spent": row[2],
+            "remaining": round(row[1] - row[2], 2), "approval_above": row[4],
+            "merchants": row[3].split(",")}
 
 
 @app.post("/agents")
@@ -94,8 +111,17 @@ def register_agent(a: Agent):
 
 
 @app.post("/demo/setup")
-def demo_setup():
-    db.execute("INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)", ("cab-trip", 500, 0, "shop_a", 280))
+def demo_setup(s: DemoSetup = DemoSetup()):
+    merchants = [m.strip() for m in s.merchants if m.strip()]
+    if s.budget <= 0:
+        return {"ok": False, "reason": "the box budget must be above 0"}
+    if s.approval_above < 0:
+        return {"ok": False, "reason": "the approval limit cannot be negative"}
+    if not merchants:
+        return {"ok": False, "reason": "pick at least one shop the box may pay"}
+
+    db.execute("INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)",
+               ("cab-trip", s.budget, 0, ",".join(merchants), s.approval_above))
     existing = db.execute("SELECT api_key FROM agents WHERE id=?", ("agent-1",)).fetchone()
     key = existing[0] if existing else secrets.token_hex(16)
     db.execute("INSERT OR REPLACE INTO agents VALUES (?,?,?)", ("agent-1", "cab-trip", key))
@@ -103,19 +129,21 @@ def demo_setup():
         "INSERT OR REPLACE INTO services (id, merchant, name, list_price, floor, strategy) VALUES (?,?,?,?,?,?)",
         ("cab-1", "shop_a", "Airport cab", 400, 250, "steady"))
     db.commit()
-    log({"event": "box_created", "box": "cab-trip", "budget": 500})
+    log({"event": "box_created", "box": "cab-trip", "budget": s.budget,
+         "approval_above": s.approval_above, "merchants": merchants})
     log({"event": "agent_registered", "agent": "agent-1", "box": "cab-trip"})
     log({"event": "service_listed", "service": "cab-1", "merchant": "shop_a", "list_price": 400})
-    return {"agent_id": "agent-1", "api_key": key, "box_id": "cab-trip", "budget": 500,
+    return {"ok": True, "agent_id": "agent-1", "api_key": key, "box_id": "cab-trip",
+            "budget": s.budget, "approval_above": s.approval_above, "merchants": merchants,
             "service_id": "cab-1", "service_name": "Airport cab", "list_price": 400}
 
 
-@app.post("/pay")
-def pay(p: Payment):
+def process_payment(p: Payment, source: str):
     agent = db.execute("SELECT box_id, api_key FROM agents WHERE id=?", (p.agent_id,)).fetchone()
     if not agent or not hmac.compare_digest(agent[1], p.api_key):
         log({"event": "payment_attempt", "agent": p.agent_id, "merchant": p.merchant,
-             "amount": p.amount, "decision": "blocked", "reason": "unknown agent or wrong key"})
+             "amount": p.amount, "decision": "blocked", "reason": "unknown agent or wrong key",
+             "source": source})
         return {"decision": "blocked", "reason": "unknown agent or wrong key"}
 
     box_id = agent[0]
@@ -139,11 +167,16 @@ def pay(p: Payment):
         db.execute("UPDATE boxes SET spent = spent + ? WHERE id=?", (p.amount, box_id))
         db.commit()
     log({"event": "payment_attempt", "agent": p.agent_id, "box": box_id, "merchant": p.merchant,
-         "amount": p.amount, "decision": decision, "reason": reason})
+         "amount": p.amount, "decision": decision, "reason": reason, "source": source})
     result = {"decision": decision, "reason": reason}
     if approval_id:
         result["approval_id"] = approval_id
     return result
+
+
+@app.post("/pay")
+def pay(p: Payment):
+    return process_payment(p, "direct")
 
 
 @app.get("/approvals")
@@ -207,11 +240,17 @@ def list_services():
 
 @app.post("/negotiate")
 def negotiate(n: Negotiation):
-    agent = db.execute("SELECT api_key FROM agents WHERE id=?", (n.agent_id,)).fetchone()
+    agent = db.execute("SELECT api_key, box_id FROM agents WHERE id=?", (n.agent_id,)).fetchone()
     if not agent or not hmac.compare_digest(agent[0], n.api_key):
         log({"event": "negotiation", "agent": n.agent_id, "result": "blocked",
              "reason": "unknown agent or wrong key"})
         return {"result": "blocked", "reason": "unknown agent or wrong key", "rounds": []}
+
+    box = db.execute("SELECT budget, spent FROM boxes WHERE id=?", (agent[1],)).fetchone()
+    if not box:
+        return {"result": "failed", "reason": "box not found", "rounds": []}
+    remaining = round(box[0] - box[1], 2)
+    effective_max = round(min(n.max_price, remaining), 2)
 
     svc = db.execute(
         "SELECT merchant, list_price, floor, strategy FROM services WHERE id=?", (n.service_id,)).fetchone()
@@ -224,10 +263,19 @@ def negotiate(n: Negotiation):
         log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id, "result": "no_deal",
              "reason": "buyer maximum is below seller minimum"})
         return {"result": "no_deal", "reason": "buyer maximum is below seller minimum",
-                "rounds": [], "strategy": strategy}
+                "rounds": [], "strategy": strategy,
+                "remaining_budget": remaining, "effective_max": effective_max}
+
+    if effective_max < floor:
+        log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id, "result": "no_deal",
+             "reason": "box does not have enough budget left for this service"})
+        return {"result": "no_deal",
+                "reason": "box does not have enough budget left for this service",
+                "rounds": [], "strategy": strategy,
+                "remaining_budget": remaining, "effective_max": effective_max}
 
     rounds = 5
-    start = n.max_price * 0.5
+    start = effective_max * 0.5
     price = None
     rounds_log = []
     for r in range(1, rounds + 1):
@@ -239,7 +287,7 @@ def negotiate(n: Negotiation):
         else:
             st = t
         seller_offer = round(list_price - (list_price - floor) * st, 2)
-        buyer_offer = round(start + (n.max_price - start) * t, 2)
+        buyer_offer = round(start + (effective_max - start) * t, 2)
         log({"event": "negotiation_round", "agent": n.agent_id, "service": n.service_id,
              "round": r, "seller_offer": seller_offer, "buyer_offer": buyer_offer})
         rounds_log.append({"round": r, "seller_offer": seller_offer, "buyer_offer": buyer_offer})
@@ -251,13 +299,17 @@ def negotiate(n: Negotiation):
         log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id,
              "result": "no_deal", "reason": "no agreement within 5 rounds"})
         return {"result": "no_deal", "reason": "no agreement within 5 rounds",
-                "rounds": rounds_log, "strategy": strategy}
+                "rounds": rounds_log, "strategy": strategy,
+                "remaining_budget": remaining, "effective_max": effective_max}
 
     log({"event": "negotiation", "agent": n.agent_id, "service": n.service_id,
          "result": "deal", "price": price})
-    payment = pay(Payment(agent_id=n.agent_id, api_key=n.api_key, merchant=merchant, amount=price))
+    payment = process_payment(
+        Payment(agent_id=n.agent_id, api_key=n.api_key, merchant=merchant, amount=price),
+        "negotiation")
     return {"result": "deal", "price": price, "payment": payment,
-            "rounds": rounds_log, "strategy": strategy}
+            "rounds": rounds_log, "strategy": strategy,
+            "remaining_budget": remaining, "effective_max": effective_max}
 
 
 @app.get("/ledger")
@@ -286,13 +338,14 @@ def alerts():
             continue
         agent = e.get("agent")
         reason = e.get("reason")
+        source = e.get("source", "direct")
         if reason == "unknown agent or wrong key":
             found.append({"agent": agent, "type": "bad_credentials",
                           "detail": "payment attempted with a wrong key or unknown agent"})
         elif reason == "merchant not allowed":
             found.append({"agent": agent, "type": "unlisted_merchant",
                           "detail": "tried to pay " + str(e.get("merchant")) + ", which is not on the allowlist"})
-        elif reason == "over budget":
+        elif reason == "over budget" and source == "direct":
             found.append({"agent": agent, "type": "over_budget",
                           "detail": "tried to spend more than the box has left"})
         times = recent.setdefault(agent, [])
@@ -301,4 +354,4 @@ def alerts():
         if len(times) == 5:
             found.append({"agent": agent, "type": "high_frequency",
                           "detail": "5 payment attempts within 60 seconds"})
-    return {"count": len(found), "alerts": found}                   
+    return {"count": len(found), "alerts": found}
