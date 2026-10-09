@@ -15,6 +15,7 @@ db = sqlite3.connect("pact.db", check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS boxes (id TEXT PRIMARY KEY, budget REAL, spent REAL, merchants TEXT, approval_above REAL)")
 db.execute("CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, box_id TEXT, api_key TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS services (id TEXT PRIMARY KEY, merchant TEXT, name TEXT, list_price REAL, floor REAL)")
+db.execute("CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT, box_id TEXT, merchant TEXT, amount REAL, status TEXT, ts REAL)")
 db.execute("CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, data TEXT, prev_hash TEXT, hash TEXT)")
 
 
@@ -61,6 +62,10 @@ class Negotiation(BaseModel):
     max_price: float
 
 
+class Decision(BaseModel):
+    approve: bool
+
+
 @app.post("/boxes")
 def create_box(b: Box):
     db.execute("INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)",
@@ -94,19 +99,65 @@ def pay(p: Payment):
     budget, spent, merchants, approval_above = db.execute(
         "SELECT budget, spent, merchants, approval_above FROM boxes WHERE id=?", (box_id,)).fetchone()
 
+    approval_id = None
     if p.merchant not in merchants.split(","):
         decision, reason = "blocked", "merchant not allowed"
     elif spent + p.amount > budget:
         decision, reason = "blocked", "over budget"
     elif p.amount > approval_above:
         decision, reason = "needs_approval", "above auto-approve limit"
+        cur = db.execute(
+            "INSERT INTO approvals (agent_id, box_id, merchant, amount, status, ts) VALUES (?,?,?,?,?,?)",
+            (p.agent_id, box_id, p.merchant, p.amount, "pending", time.time()))
+        db.commit()
+        approval_id = cur.lastrowid
     else:
         decision, reason = "approved", "within all rules"
         db.execute("UPDATE boxes SET spent = spent + ? WHERE id=?", (p.amount, box_id))
         db.commit()
     log({"event": "payment_attempt", "agent": p.agent_id, "box": box_id, "merchant": p.merchant,
          "amount": p.amount, "decision": decision, "reason": reason})
-    return {"decision": decision, "reason": reason}
+    result = {"decision": decision, "reason": reason}
+    if approval_id:
+        result["approval_id"] = approval_id
+    return result
+
+
+@app.get("/approvals")
+def list_approvals():
+    rows = db.execute(
+        "SELECT id, agent_id, box_id, merchant, amount, status FROM approvals ORDER BY id DESC").fetchall()
+    return [{"id": r[0], "agent": r[1], "box": r[2], "merchant": r[3],
+             "amount": r[4], "status": r[5]} for r in rows]
+
+
+@app.post("/approvals/{approval_id}/decide")
+def decide(approval_id: int, d: Decision):
+    row = db.execute(
+        "SELECT agent_id, box_id, merchant, amount, status FROM approvals WHERE id=?",
+        (approval_id,)).fetchone()
+    if not row:
+        return {"ok": False, "reason": "approval not found"}
+    agent_id, box_id, merchant, amount, status = row
+    if status != "pending":
+        return {"ok": False, "reason": "already " + status}
+
+    reason = "human decision"
+    if d.approve:
+        budget, spent = db.execute("SELECT budget, spent FROM boxes WHERE id=?", (box_id,)).fetchone()
+        if spent + amount > budget:
+            new_status, reason = "rejected", "over budget at approval time"
+        else:
+            db.execute("UPDATE boxes SET spent = spent + ? WHERE id=?", (amount, box_id))
+            new_status = "approved"
+    else:
+        new_status = "rejected"
+
+    db.execute("UPDATE approvals SET status=? WHERE id=?", (new_status, approval_id))
+    db.commit()
+    log({"event": "approval_decision", "approval": approval_id, "agent": agent_id, "box": box_id,
+         "merchant": merchant, "amount": amount, "decision": new_status, "reason": reason})
+    return {"ok": True, "status": new_status}
 
 
 @app.post("/services")

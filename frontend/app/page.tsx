@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import Nav from "./Nav";
 
 const API = "http://127.0.0.1:8000";
 
@@ -30,6 +31,7 @@ export default function Home() {
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100 p-8">
       <div className="max-w-5xl mx-auto space-y-8">
+        <Nav />
         <div className="flex items-center justify-between">
           <h1 className="text-3xl font-bold">PACT: Agent Commerce Control</h1>
           <span
