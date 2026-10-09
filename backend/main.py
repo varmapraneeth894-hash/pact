@@ -1,7 +1,13 @@
-import hashlib, hmac, json, secrets, sqlite3, time
+import hashlib, hmac, json, os, secrets, sqlite3, time
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
 
 app = FastAPI()
 app.add_middleware(
@@ -21,7 +27,10 @@ except sqlite3.OperationalError:
     pass
 db.execute("CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT, box_id TEXT, merchant TEXT, amount REAL, status TEXT, ts REAL)")
 db.execute("CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, data TEXT, prev_hash TEXT, hash TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS anchors (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, ledger_id INTEGER, hash TEXT, mode TEXT, tx_hash TEXT, network TEXT, note TEXT)")
 db.commit()
+
+SEPOLIA_EXPLORER = "https://sepolia.etherscan.io/tx/"
 
 
 def log(event: dict):
@@ -355,3 +364,126 @@ def alerts():
             found.append({"agent": agent, "type": "high_frequency",
                           "detail": "5 payment attempts within 60 seconds"})
     return {"count": len(found), "alerts": found}
+
+
+# ---------------------------------------------------------------
+# Anchoring: save the log's latest fingerprint outside the chain of
+# entries. On the blockchain if the wallet has test coins, otherwise
+# locally (clearly labelled).
+# ---------------------------------------------------------------
+
+def try_anchor_on_chain(hash_hex: str):
+    key = os.getenv("PRIVATE_KEY")
+    rpc = os.getenv("RPC_URL")
+    if not key or not rpc:
+        return None, "no wallet is set up in backend/.env"
+    try:
+        from web3 import Web3
+    except Exception:
+        return None, "the web3 library is not installed"
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 20}))
+        acct = w3.eth.account.from_key(key)
+        balance = w3.eth.get_balance(acct.address)
+        if balance == 0:
+            return None, "the wallet has no test coins yet"
+        gas_price = int(w3.eth.gas_price * 1.2)
+        gas_limit = 40000
+        if balance < gas_limit * gas_price:
+            return None, "the wallet balance is too low to pay the network fee"
+        tx = {
+            "to": acct.address,
+            "value": 0,
+            "data": "0x" + hash_hex,
+            "gas": gas_limit,
+            "gasPrice": gas_price,
+            "nonce": w3.eth.get_transaction_count(acct.address),
+            "chainId": w3.eth.chain_id,
+        }
+        signed = acct.sign_transaction(tx)
+        raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+        tx_hash = w3.eth.send_raw_transaction(raw).hex()
+        if not tx_hash.startswith("0x"):
+            tx_hash = "0x" + tx_hash
+        return {"tx_hash": tx_hash, "chain_id": tx["chainId"]}, ""
+    except Exception as e:
+        return None, "blockchain error: " + str(e)[:140]
+
+
+def read_chain_hash(tx_hash: str):
+    rpc = os.getenv("RPC_URL")
+    if not rpc:
+        return None
+    try:
+        from web3 import Web3
+        w3 = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 15}))
+        data = w3.eth.get_transaction(tx_hash)["input"]
+        h = data.hex() if hasattr(data, "hex") else str(data)
+        return h[2:] if h.startswith("0x") else h
+    except Exception:
+        return None
+
+
+def explorer_for(network, tx_hash):
+    if tx_hash and str(network) == "11155111":
+        return SEPOLIA_EXPLORER + tx_hash
+    return None
+
+
+@app.post("/anchor")
+def anchor():
+    row = db.execute("SELECT id, hash FROM ledger ORDER BY id DESC LIMIT 1").fetchone()
+    if not row:
+        return {"ok": False, "reason": "the log is empty, nothing to anchor"}
+    ledger_id, h = row
+    chain, why = try_anchor_on_chain(h)
+    if chain:
+        mode, tx_hash, network, note = "chain", chain["tx_hash"], str(chain["chain_id"]), ""
+    else:
+        mode, tx_hash, network, note = "local", None, None, why
+    db.execute(
+        "INSERT INTO anchors (ts, ledger_id, hash, mode, tx_hash, network, note) VALUES (?,?,?,?,?,?,?)",
+        (time.time(), ledger_id, h, mode, tx_hash, network, note))
+    db.commit()
+    log({"event": "anchor", "ledger_id": ledger_id, "mode": mode, "tx_hash": tx_hash})
+    return {"ok": True, "mode": mode, "ledger_id": ledger_id, "hash": h,
+            "tx_hash": tx_hash, "explorer_url": explorer_for(network, tx_hash), "note": note}
+
+
+@app.get("/anchors")
+def list_anchors():
+    rows = db.execute(
+        "SELECT id, ts, ledger_id, hash, mode, tx_hash, network, note FROM anchors ORDER BY id DESC").fetchall()
+    return [{"id": r[0], "ts": r[1], "ledger_id": r[2], "hash": r[3], "mode": r[4],
+             "tx_hash": r[5], "explorer_url": explorer_for(r[6], r[5]), "note": r[7] or ""}
+            for r in rows]
+
+
+@app.get("/anchors/check")
+def check_anchors():
+    rows = db.execute(
+        "SELECT id, ledger_id, hash, mode, tx_hash FROM anchors ORDER BY id").fetchall()
+    results = []
+    all_ok = True
+    for aid, ledger_id, stored_hash, mode, tx_hash in rows:
+        anchored = stored_hash
+        source = "local database"
+        if mode == "chain" and tx_hash:
+            onchain = read_chain_hash(tx_hash)
+            if onchain:
+                anchored = onchain
+                source = "blockchain"
+            else:
+                source = "local database (could not read the blockchain)"
+        current = db.execute("SELECT hash FROM ledger WHERE id=?", (ledger_id,)).fetchone()
+        if not current:
+            status = "MISSING"
+        elif current[0] == anchored:
+            status = "match"
+        else:
+            status = "MISMATCH"
+        if status != "match":
+            all_ok = False
+        results.append({"id": aid, "ledger_id": ledger_id, "mode": mode,
+                        "status": status, "compared_with": source})
+    return {"ok": all_ok, "count": len(results), "results": results}
