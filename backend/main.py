@@ -96,7 +96,8 @@ def register_agent(a: Agent):
 @app.post("/demo/setup")
 def demo_setup():
     db.execute("INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)", ("cab-trip", 500, 0, "shop_a", 280))
-    key = secrets.token_hex(16)
+    existing = db.execute("SELECT api_key FROM agents WHERE id=?", ("agent-1",)).fetchone()
+    key = existing[0] if existing else secrets.token_hex(16)
     db.execute("INSERT OR REPLACE INTO agents VALUES (?,?,?)", ("agent-1", "cab-trip", key))
     db.execute(
         "INSERT OR REPLACE INTO services (id, merchant, name, list_price, floor, strategy) VALUES (?,?,?,?,?,?)",
