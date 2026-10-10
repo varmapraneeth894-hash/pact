@@ -19,6 +19,12 @@ app.add_middleware(
 
 db = sqlite3.connect("pact.db", check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS boxes (id TEXT PRIMARY KEY, budget REAL, spent REAL, merchants TEXT, approval_above REAL)")
+try:
+    db.execute("ALTER TABLE boxes ADD COLUMN closed INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
+db.execute("CREATE TABLE IF NOT EXISTS wallet (id TEXT PRIMARY KEY, balance REAL)")
+db.execute("INSERT OR IGNORE INTO wallet (id, balance) VALUES ('main', 2000)")
 db.execute("CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, box_id TEXT, api_key TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS services (id TEXT PRIMARY KEY, merchant TEXT, name TEXT, list_price REAL, floor REAL)")
 try:
@@ -40,6 +46,42 @@ def log(event: dict):
     h = hashlib.sha256((prev + data).encode()).hexdigest()
     db.execute("INSERT INTO ledger (ts, data, prev_hash, hash) VALUES (?,?,?,?)", (time.time(), data, prev, h))
     db.commit()
+
+
+# ---------------- wallet helpers (simulated money) ----------------
+
+def wallet_balance():
+    row = db.execute("SELECT balance FROM wallet WHERE id='main'").fetchone()
+    return round(row[0], 2) if row else 0.0
+
+
+def set_wallet(balance):
+    db.execute("UPDATE wallet SET balance=? WHERE id='main'", (round(balance, 2),))
+
+
+def box_remaining(budget, spent, closed):
+    if closed:
+        return 0.0
+    return round(budget - spent, 2)
+
+
+def fund_box(box_id, budget, merchants, approval_above):
+    old = db.execute("SELECT budget, spent, closed FROM boxes WHERE id=?", (box_id,)).fetchone()
+    refund = box_remaining(old[0], old[1], old[2]) if old else 0.0
+    available = round(wallet_balance() + refund, 2)
+    if budget > available:
+        return False, f"the main wallet has only ₹{available:g} available, not enough to fund a ₹{budget:g} box"
+    if refund > 0:
+        log({"event": "wallet_refund", "box": box_id, "amount": refund})
+    set_wallet(available - budget)
+    db.execute(
+        "INSERT OR REPLACE INTO boxes (id, budget, spent, merchants, approval_above, closed) VALUES (?,?,0,?,?,0)",
+        (box_id, budget, ",".join(merchants), approval_above))
+    db.commit()
+    log({"event": "box_funded", "box": box_id, "amount": budget,
+         "approval_above": approval_above, "merchants": merchants,
+         "wallet_balance": wallet_balance()})
+    return True, ""
 
 
 class Box(BaseModel):
@@ -87,24 +129,65 @@ class DemoSetup(BaseModel):
     merchants: list[str] = ["shop_a"]
 
 
+class TopUp(BaseModel):
+    amount: float
+
+
+@app.get("/wallet")
+def get_wallet():
+    rows = db.execute("SELECT budget, spent, closed FROM boxes").fetchall()
+    in_boxes = round(sum(box_remaining(b, s, c) for b, s, c in rows), 2)
+    spent = round(sum(s for b, s, c in rows), 2)
+    return {"ok": True, "balance": wallet_balance(), "in_boxes": in_boxes, "spent": spent}
+
+
+@app.post("/wallet/topup")
+def topup(t: TopUp):
+    if t.amount < 1 or t.amount > 10000:
+        return {"ok": False, "reason": "enter an amount between 1 and 10000"}
+    set_wallet(wallet_balance() + t.amount)
+    db.commit()
+    log({"event": "wallet_topup", "amount": t.amount, "wallet_balance": wallet_balance()})
+    return {"ok": True, "balance": wallet_balance()}
+
+
 @app.post("/boxes")
 def create_box(b: Box):
-    db.execute("INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)",
-               (b.id, b.budget, 0, ",".join(b.merchants), b.approval_above))
-    db.commit()
-    log({"event": "box_created", "box": b.id, "budget": b.budget})
-    return {"ok": True}
+    if b.budget <= 0:
+        return {"ok": False, "reason": "the box budget must be above 0"}
+    ok, why = fund_box(b.id, b.budget, b.merchants, b.approval_above)
+    if not ok:
+        return {"ok": False, "reason": why}
+    return {"ok": True, "wallet_balance": wallet_balance()}
 
 
 @app.get("/boxes/{box_id}")
 def get_box(box_id: str):
     row = db.execute(
-        "SELECT id, budget, spent, merchants, approval_above FROM boxes WHERE id=?", (box_id,)).fetchone()
+        "SELECT id, budget, spent, merchants, approval_above, closed FROM boxes WHERE id=?", (box_id,)).fetchone()
     if not row:
         return {"ok": False, "reason": "box not found"}
     return {"ok": True, "id": row[0], "budget": row[1], "spent": row[2],
-            "remaining": round(row[1] - row[2], 2), "approval_above": row[4],
-            "merchants": row[3].split(",")}
+            "remaining": box_remaining(row[1], row[2], row[5]), "approval_above": row[4],
+            "merchants": row[3].split(","), "closed": bool(row[5])}
+
+
+@app.post("/boxes/{box_id}/close")
+def close_box(box_id: str):
+    row = db.execute("SELECT budget, spent, closed FROM boxes WHERE id=?", (box_id,)).fetchone()
+    if not row:
+        return {"ok": False, "reason": "box not found"}
+    if row[2]:
+        return {"ok": False, "reason": "box is already closed"}
+    returned = box_remaining(row[0], row[1], 0)
+    db.execute("UPDATE boxes SET closed=1 WHERE id=?", (box_id,))
+    rejected = db.execute(
+        "UPDATE approvals SET status='rejected' WHERE box_id=? AND status='pending'", (box_id,)).rowcount
+    set_wallet(wallet_balance() + returned)
+    db.commit()
+    log({"event": "box_closed", "box": box_id, "amount": returned,
+         "wallet_balance": wallet_balance(), "pending_approvals_rejected": rejected})
+    return {"ok": True, "returned": returned, "wallet_balance": wallet_balance()}
 
 
 @app.post("/agents")
@@ -129,8 +212,10 @@ def demo_setup(s: DemoSetup = DemoSetup()):
     if not merchants:
         return {"ok": False, "reason": "pick at least one shop the box may pay"}
 
-    db.execute("INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)",
-               ("cab-trip", s.budget, 0, ",".join(merchants), s.approval_above))
+    ok, why = fund_box("cab-trip", s.budget, merchants, s.approval_above)
+    if not ok:
+        return {"ok": False, "reason": why}
+
     existing = db.execute("SELECT api_key FROM agents WHERE id=?", ("agent-1",)).fetchone()
     key = existing[0] if existing else secrets.token_hex(16)
     db.execute("INSERT OR REPLACE INTO agents VALUES (?,?,?)", ("agent-1", "cab-trip", key))
@@ -138,13 +223,12 @@ def demo_setup(s: DemoSetup = DemoSetup()):
         "INSERT OR REPLACE INTO services (id, merchant, name, list_price, floor, strategy) VALUES (?,?,?,?,?,?)",
         ("cab-1", "shop_a", "Airport cab", 400, 250, "steady"))
     db.commit()
-    log({"event": "box_created", "box": "cab-trip", "budget": s.budget,
-         "approval_above": s.approval_above, "merchants": merchants})
     log({"event": "agent_registered", "agent": "agent-1", "box": "cab-trip"})
     log({"event": "service_listed", "service": "cab-1", "merchant": "shop_a", "list_price": 400})
     return {"ok": True, "agent_id": "agent-1", "api_key": key, "box_id": "cab-trip",
             "budget": s.budget, "approval_above": s.approval_above, "merchants": merchants,
-            "service_id": "cab-1", "service_name": "Airport cab", "list_price": 400}
+            "service_id": "cab-1", "service_name": "Airport cab", "list_price": 400,
+            "wallet_balance": wallet_balance()}
 
 
 def process_payment(p: Payment, source: str):
@@ -156,11 +240,13 @@ def process_payment(p: Payment, source: str):
         return {"decision": "blocked", "reason": "unknown agent or wrong key"}
 
     box_id = agent[0]
-    budget, spent, merchants, approval_above = db.execute(
-        "SELECT budget, spent, merchants, approval_above FROM boxes WHERE id=?", (box_id,)).fetchone()
+    budget, spent, merchants, approval_above, closed = db.execute(
+        "SELECT budget, spent, merchants, approval_above, closed FROM boxes WHERE id=?", (box_id,)).fetchone()
 
     approval_id = None
-    if p.merchant not in merchants.split(","):
+    if closed:
+        decision, reason = "blocked", "box is closed"
+    elif p.merchant not in merchants.split(","):
         decision, reason = "blocked", "merchant not allowed"
     elif spent + p.amount > budget:
         decision, reason = "blocked", "over budget"
@@ -209,8 +295,11 @@ def decide(approval_id: int, d: Decision):
 
     reason = "human decision"
     if d.approve:
-        budget, spent = db.execute("SELECT budget, spent FROM boxes WHERE id=?", (box_id,)).fetchone()
-        if spent + amount > budget:
+        budget, spent, closed = db.execute(
+            "SELECT budget, spent, closed FROM boxes WHERE id=?", (box_id,)).fetchone()
+        if closed:
+            new_status, reason = "rejected", "box is closed"
+        elif spent + amount > budget:
             new_status, reason = "rejected", "over budget at approval time"
         else:
             db.execute("UPDATE boxes SET spent = spent + ? WHERE id=?", (amount, box_id))
@@ -255,10 +344,10 @@ def negotiate(n: Negotiation):
              "reason": "unknown agent or wrong key"})
         return {"result": "blocked", "reason": "unknown agent or wrong key", "rounds": []}
 
-    box = db.execute("SELECT budget, spent FROM boxes WHERE id=?", (agent[1],)).fetchone()
+    box = db.execute("SELECT budget, spent, closed FROM boxes WHERE id=?", (agent[1],)).fetchone()
     if not box:
         return {"result": "failed", "reason": "box not found", "rounds": []}
-    remaining = round(box[0] - box[1], 2)
+    remaining = box_remaining(box[0], box[1], box[2])
     effective_max = round(min(n.max_price, remaining), 2)
 
     svc = db.execute(
@@ -357,6 +446,9 @@ def alerts():
         elif reason == "over budget" and source == "direct":
             found.append({"agent": agent, "type": "over_budget",
                           "detail": "tried to spend more than the box has left"})
+        elif reason == "box is closed" and source == "direct":
+            found.append({"agent": agent, "type": "closed_box",
+                          "detail": "tried to pay from a box that was already closed"})
         times = recent.setdefault(agent, [])
         times.append(ts)
         times[:] = [t for t in times if ts - t <= 60]

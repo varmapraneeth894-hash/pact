@@ -1,10 +1,87 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Nav from "../Nav";
 
 const API = "http://127.0.0.1:8000";
 const SHOPS = ["shop_a", "shop_b"];
+const TWEEN_DURATION = 800;
+const ROUND_REVEAL_INTERVAL = TWEEN_DURATION + 150;
+
+function useTween(target: number, ms = 800) {
+  const [value, setValue] = useState(target);
+  const current = useRef(target);
+  useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      current.current = target;
+      setValue(target);
+      return;
+    }
+    const from = current.current;
+    const start = performance.now();
+    let raf = 0;
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - start) / ms);
+      const eased = 1 - Math.pow(1 - t, 3);
+      current.current = from + (target - from) * eased;
+      setValue(current.current);
+      if (t < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [target, ms]);
+  return value;
+}
+
+function useDampedWobble(active: boolean) {
+  const [value, setValue] = useState(0);
+  useEffect(() => {
+    if (!active || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setValue(0);
+      return;
+    }
+    const start = performance.now();
+    const duration = 1000;
+    let raf = 0;
+    const tick = (now: number) => {
+      const progress = Math.min(1, (now - start) / duration);
+      setValue(3 * Math.sin(progress * Math.PI * 6) * (1 - progress));
+      if (progress < 1) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        setValue(0);
+      }
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [active]);
+  return value;
+}
+
+function useSoftPulse(active: boolean) {
+  const [value, setValue] = useState(0);
+  useEffect(() => {
+    if (!active || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setValue(0);
+      return;
+    }
+    const start = performance.now();
+    const duration = 900;
+    let raf = 0;
+    const tick = (now: number) => {
+      const progress = Math.min(1, (now - start) / duration);
+      setValue(Math.sin(progress * Math.PI));
+      if (progress < 1) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        setValue(0);
+      }
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [active]);
+  return value;
+}
 
 interface SetupRecord {
   ok?: boolean;
@@ -78,6 +155,7 @@ export default function Negotiate() {
   const [approvalInput, setApprovalInput] = useState(280);
   const [shops, setShops] = useState<Record<string, boolean>>({ shop_a: true, shop_b: false });
   const [guard, setGuard] = useState<GuardResult[]>([]);
+  const revealTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   async function loadServices() {
     try {
@@ -104,6 +182,14 @@ export default function Negotiate() {
       }
     } catch (e) {}
     loadServices();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (revealTimer.current !== null) {
+        clearInterval(revealTimer.current);
+      }
+    };
   }, []);
 
   async function doSetup() {
@@ -142,6 +228,10 @@ export default function Negotiate() {
 
   async function negotiate() {
     if (!setup || !serviceId) return;
+    if (revealTimer.current !== null) {
+      clearInterval(revealTimer.current);
+      revealTimer.current = null;
+    }
     setBusy(true);
     setResult(null);
     setShown(0);
@@ -167,15 +257,18 @@ export default function Negotiate() {
         return;
       }
       let i = 0;
-      const t = setInterval(() => {
+      revealTimer.current = setInterval(() => {
         i++;
         setShown(i);
         if (i >= n) {
-          clearInterval(t);
+          if (revealTimer.current !== null) {
+            clearInterval(revealTimer.current);
+            revealTimer.current = null;
+          }
           setBusy(false);
           loadBox(setup.box_id);
         }
-      }, 900);
+      }, ROUND_REVEAL_INTERVAL);
     } catch (e) {
       setError("Cannot reach the backend. Is it running?");
       setBusy(false);
@@ -237,7 +330,16 @@ export default function Negotiate() {
   if (cur && !dealt) {
     angle = Math.max(-18, Math.min(18, -((cur.seller_offer - cur.buyer_offer) / maxGap) * 18));
   }
-  const rad = (angle * Math.PI) / 180;
+  const animatedAngle = useTween(angle, TWEEN_DURATION);
+  const sellerAmount = useTween(sellerVal ?? 0, TWEEN_DURATION);
+  const buyerAmount = useTween(buyerVal ?? 0, TWEEN_DURATION);
+  const wobble = useDampedWobble(dealt);
+  const pulse = useSoftPulse(dealt);
+  const graphProgress = useTween(Math.max(shown - 1, 0), TWEEN_DURATION);
+  const dotProgress = useTween(shown, TWEEN_DURATION);
+  const roundListProgress = useTween(shown, 250);
+  const dealProgress = useTween(dealt ? 1 : 0, TWEEN_DURATION);
+  const rad = ((animatedAngle + wobble) * Math.PI) / 180;
   const L = 180;
   const lx = 300 - L * Math.cos(rad);
   const ly = 60 - L * Math.sin(rad);
@@ -257,8 +359,26 @@ export default function Negotiate() {
   const yMax = hi + span * 0.1;
   const gx = (i: number) => padL + (i / 4) * (W - padL - padR);
   const gy = (v: number) => padT + (1 - (v - yMin) / (yMax - yMin)) * (H - padT - padB);
-  const sellerPts = rounds.slice(0, shown).map((r, i) => gx(i) + "," + gy(r.seller_offer)).join(" ");
-  const buyerPts = rounds.slice(0, shown).map((r, i) => gx(i) + "," + gy(r.buyer_offer)).join(" ");
+  const animatedPoints = (offer: "seller_offer" | "buyer_offer") => {
+    if (shown === 0) return "";
+    const endIndex = shown - 1;
+    const progress = Math.max(0, Math.min(graphProgress, endIndex));
+    const lastComplete = Math.floor(progress);
+    const points = rounds
+      .slice(0, lastComplete + 1)
+      .map((round, index) => gx(index) + "," + gy(round[offer]));
+    if (lastComplete < endIndex) {
+      const startValue = rounds[lastComplete][offer];
+      const endValue = rounds[lastComplete + 1][offer];
+      const segment = progress - lastComplete;
+      const x = gx(lastComplete) + (gx(lastComplete + 1) - gx(lastComplete)) * segment;
+      const value = startValue + (endValue - startValue) * segment;
+      points.push(x + "," + gy(value));
+    }
+    return points.join(" ");
+  };
+  const sellerPts = animatedPoints("seller_offer");
+  const buyerPts = animatedPoints("buyer_offer");
   const ticks = [0, 1, 2, 3].map((k) => yMin + ((yMax - yMin) * k) / 3);
   const lastIdx = Math.max(shown - 1, 0);
 
@@ -509,30 +629,36 @@ export default function Negotiate() {
                     </span>
                   </div>
                   <svg viewBox="0 0 600 230" className="mt-3 w-full overflow-visible">
+                    <defs>
+                      <filter id="scaleGlow" x="-100%" y="-100%" width="300%" height="300%">
+                        <feGaussianBlur stdDeviation="6" />
+                      </filter>
+                    </defs>
                     <line x1="300" y1="60" x2="300" y2="205" stroke="#334155" strokeWidth="7" strokeLinecap="round" />
                     <rect x="240" y="205" width="120" height="10" rx="5" fill="#334155" />
+                    <circle cx="300" cy="60" r="20" fill="#4ade80" opacity={pulse * 0.45} filter="url(#scaleGlow)" />
                     <circle cx="300" cy="60" r="12" fill={beamColor} opacity="0.12" />
-                    <circle cx="300" cy="60" r="7" fill={beamColor} style={{ transition: "fill 0.25s ease-in-out" }} />
+                    <circle cx="300" cy="60" r="7" fill={beamColor} />
 
-                    <g style={{ transform: "rotate(" + angle + "deg)", transformOrigin: "300px 60px", transition: "transform 0.25s ease-in-out" }}>
-                      <line x1={300 - L} y1="60" x2={300 + L} y2="60" stroke={beamColor} strokeWidth="8" strokeLinecap="round" style={{ transition: "stroke 0.25s ease-in-out" }} />
+                    <g style={{ transform: "rotate(" + (animatedAngle + wobble) + "deg)", transformOrigin: "300px 60px", willChange: "transform" }}>
+                      <line x1={300 - L} y1="60" x2={300 + L} y2="60" stroke={beamColor} strokeWidth="8" strokeLinecap="round" />
                     </g>
 
-                    <g style={{ transform: "translate(" + lx + "px," + ly + "px)", transition: "transform 0.25s ease-in-out" }}>
+                    <g style={{ transform: "translate(" + lx + "px," + ly + "px)", willChange: "transform" }}>
                       <line x1="0" y1="0" x2="-48" y2="62" stroke="#64748b" strokeWidth="2" />
                       <line x1="0" y1="0" x2="48" y2="62" stroke="#64748b" strokeWidth="2" />
                       <rect x="-58" y="62" width="116" height="12" rx="6" fill="#fb7185" />
                       <text x="0" y="98" textAnchor="middle" fill="#fda4af" fontSize="15" fontWeight="600">
-                        {sellerVal !== undefined ? "Seller ₹" + sellerVal : "Seller"}
+                        {sellerVal !== undefined ? "Seller ₹" + Math.round(sellerAmount) : "Seller"}
                       </text>
                     </g>
 
-                    <g style={{ transform: "translate(" + rx + "px," + ry + "px)", transition: "transform 0.25s ease-in-out" }}>
+                    <g style={{ transform: "translate(" + rx + "px," + ry + "px)", willChange: "transform" }}>
                       <line x1="0" y1="0" x2="-48" y2="62" stroke="#64748b" strokeWidth="2" />
                       <line x1="0" y1="0" x2="48" y2="62" stroke="#64748b" strokeWidth="2" />
                       <rect x="-58" y="62" width="116" height="12" rx="6" fill="#34d399" />
                       <text x="0" y="98" textAnchor="middle" fill="#6ee7b7" fontSize="15" fontWeight="600">
-                        {buyerVal !== undefined ? "Buyer ₹" + buyerVal : "Buyer"}
+                        {buyerVal !== undefined ? "Buyer ₹" + Math.round(buyerAmount) : "Buyer"}
                       </text>
                     </g>
                   </svg>
@@ -578,23 +704,53 @@ export default function Negotiate() {
                     {shown > 0 && <polyline points={buyerPts} fill="none" stroke="#34d399" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />}
 
                     {rounds.slice(0, shown).map((r, i) => (
-                      <g key={i}>
-                        <circle cx={gx(i)} cy={gy(r.seller_offer)} r="5" fill="#fb7185" stroke="#0f172a" strokeWidth="2" />
-                        <circle cx={gx(i)} cy={gy(r.buyer_offer)} r="5" fill="#34d399" stroke="#0f172a" strokeWidth="2" />
+                      <g
+                        key={i}
+                        transform={"translate(" + gx(i) + " " + gy(r.seller_offer) + ") scale(" + (0.65 + 0.35 * Math.min(1, Math.max(0, dotProgress - i))) + ")"}
+                        opacity={Math.min(1, Math.max(0, dotProgress - i))}
+                        style={{ willChange: "transform, opacity" }}
+                      >
+                        <circle cx={0} cy={0} r="5" fill="#fb7185" stroke="#0f172a" strokeWidth="2" />
+                      </g>
+                    ))}
+                    {rounds.slice(0, shown).map((r, i) => (
+                      <g
+                        key={"buyer-" + i}
+                        transform={"translate(" + gx(i) + " " + gy(r.buyer_offer) + ") scale(" + (0.65 + 0.35 * Math.min(1, Math.max(0, dotProgress - i))) + ")"}
+                        opacity={Math.min(1, Math.max(0, dotProgress - i))}
+                        style={{ willChange: "transform, opacity" }}
+                      >
+                        <circle cx={0} cy={0} r="5" fill="#34d399" stroke="#0f172a" strokeWidth="2" />
                       </g>
                     ))}
 
                     {dealt && (
-                      <g>
+                      <g
+                        opacity={dealProgress}
+                        transform={"translate(" + padL + " " + gy(result.price) + ") scale(" + dealProgress + " 1) translate(" + -padL + " " + -gy(result.price) + ")"}
+                        style={{ willChange: "transform, opacity" }}
+                      >
                         <line x1={padL} y1={gy(result.price)} x2={W - padR} y2={gy(result.price)}
                           stroke="#fbbf24" strokeWidth="2" strokeDasharray="6 5" opacity="0.8" />
-                        <circle cx={gx(lastIdx)} cy={gy(result.price)} r="11" fill="#fbbf24" opacity="0.14" />
-                        <circle cx={gx(lastIdx)} cy={gy(result.price)} r="6" fill="#fbbf24" filter="url(#dealGlow)" />
-                        <rect x={W - padR - 94} y={gy(result.price) - 28} width="94" height="22" rx="11" fill="#78350f" opacity="0.72" />
-                        <text x={W - padR - 47} y={gy(result.price) - 13} textAnchor="middle" fill="#fde68a" fontSize="11" fontWeight="700">
-                          Deal ₹{result.price}
-                        </text>
                       </g>
+                    )}
+                    {dealt && (
+                      <>
+                        <g
+                          transform={"translate(" + gx(lastIdx) + " " + gy(result.price) + ") scale(" + (0.72 + 0.28 * dealProgress + 0.16 * Math.sin(Math.PI * dealProgress)) + ")"}
+                          opacity={dealProgress}
+                          style={{ willChange: "transform, opacity" }}
+                        >
+                          <circle cx="0" cy="0" r="11" fill="#fbbf24" opacity="0.14" />
+                          <circle cx="0" cy="0" r="6" fill="#fbbf24" filter="url(#dealGlow)" />
+                        </g>
+                        <g opacity={dealProgress}>
+                          <rect x={W - padR - 94} y={gy(result.price) - 28} width="94" height="22" rx="11" fill="#78350f" opacity="0.72" />
+                          <text x={W - padR - 47} y={gy(result.price) - 13} textAnchor="middle" fill="#fde68a" fontSize="11" fontWeight="700">
+                            Deal ₹{result.price}
+                          </text>
+                        </g>
+                      </>
                     )}
                   </svg>
                   <div className="flex flex-wrap justify-center gap-x-5 gap-y-2 text-xs">
@@ -626,13 +782,23 @@ export default function Negotiate() {
                     <h3 className="text-sm font-semibold text-slate-200">
                       Negotiation rounds{result.strategy ? " · " + result.strategy + " seller" : ""}
                     </h3>
-                    {rounds.slice(0, shown).map((r) => (
-                      <div key={r.round} className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-slate-950 p-3 text-sm sm:grid-cols-[auto_1fr_1fr] sm:items-center sm:gap-4">
+                    {rounds.slice(0, shown).map((r, index) => {
+                      const reveal = Math.min(1, Math.max(0, roundListProgress - index));
+                      return (
+                      <div
+                        key={r.round}
+                        style={{
+                          opacity: reveal,
+                          transform: "translateY(" + (1 - reveal) * 6 + "px)",
+                          willChange: "transform, opacity",
+                        }}
+                        className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-slate-950 p-3 text-sm sm:grid-cols-[auto_1fr_1fr] sm:items-center sm:gap-4"
+                      >
                         <span className="font-medium text-slate-200">Round {r.round}</span>
                         <span className="text-rose-300">Seller asks ₹{r.seller_offer}</span>
                         <span className="text-emerald-300 sm:text-right">Buyer offers ₹{r.buyer_offer}</span>
                       </div>
-                    ))}
+                    )})}
                   </div>
                 )}
 
