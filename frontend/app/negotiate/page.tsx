@@ -6,13 +6,70 @@ import Nav from "../Nav";
 const API = "http://127.0.0.1:8000";
 const SHOPS = ["shop_a", "shop_b"];
 
+interface SetupRecord {
+  ok?: boolean;
+  reason?: string;
+  agent_id: string;
+  api_key: string;
+  box_id: string;
+  service_id: string;
+}
+
+interface BoxRecord {
+  ok?: boolean;
+  remaining: number;
+  budget: number;
+  approval_above: number;
+  merchants: string[];
+}
+
+interface ServiceRecord {
+  id: string;
+  name: string;
+  list_price: number;
+  strategy: string;
+}
+
+interface NegotiationRound {
+  round: number;
+  seller_offer: number;
+  buyer_offer: number;
+}
+
+interface PaymentResult {
+  decision?: string;
+  reason?: string;
+}
+
+interface NegotiationResult {
+  rounds?: NegotiationRound[];
+  price: number;
+  result?: string;
+  strategy?: string;
+  reason?: string;
+  payment?: PaymentResult;
+}
+
+interface GuardRequest {
+  agent_id: string;
+  api_key: string;
+  merchant: string;
+  amount: number;
+}
+
+interface GuardResult {
+  label: string;
+  decision: string;
+  reason: string;
+}
+
 export default function Negotiate() {
-  const [setup, setSetup] = useState<any>(null);
-  const [box, setBox] = useState<any>(null);
-  const [services, setServices] = useState<any[]>([]);
+  const [setup, setSetup] = useState<SetupRecord | null>(null);
+  const [box, setBox] = useState<BoxRecord | null>(null);
+  const [services, setServices] = useState<ServiceRecord[]>([]);
   const [serviceId, setServiceId] = useState("");
   const [maxPrice, setMaxPrice] = useState(300);
-  const [result, setResult] = useState<any>(null);
+  const [result, setResult] = useState<NegotiationResult | null>(null);
   const [shown, setShown] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -20,7 +77,7 @@ export default function Negotiate() {
   const [budgetInput, setBudgetInput] = useState(500);
   const [approvalInput, setApprovalInput] = useState(280);
   const [shops, setShops] = useState<Record<string, boolean>>({ shop_a: true, shop_b: false });
-  const [guard, setGuard] = useState<any[]>([]);
+  const [guard, setGuard] = useState<GuardResult[]>([]);
 
   async function loadServices() {
     try {
@@ -127,7 +184,7 @@ export default function Negotiate() {
 
   async function tryGuard(kind: string) {
     if (!setup || !box) return;
-    const body: any = {
+    const body: GuardRequest = {
       agent_id: setup.agent_id,
       api_key: setup.api_key,
       merchant: box.merchants[0],
@@ -159,7 +216,7 @@ export default function Negotiate() {
     }
   }
 
-  const rounds: any[] = result?.rounds || [];
+  const rounds: NegotiationRound[] = result?.rounds || [];
   const finished = result && shown >= rounds.length;
   const pay = result?.payment;
   const dealt = !!finished && result?.result === "deal";
@@ -206,295 +263,464 @@ export default function Negotiate() {
   const lastIdx = Math.max(shown - 1, 0);
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 p-8">
-      <div className="max-w-3xl mx-auto space-y-8">
+    <main className="min-h-screen bg-slate-950 px-4 py-6 text-slate-100 sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-7xl space-y-8">
         <Nav />
-        <h1 className="text-3xl font-bold">Negotiate</h1>
+        <header className="space-y-2">
+          <p className="text-xs font-semibold uppercase tracking-[0.18em] text-teal-400">PACT · Agent commerce</p>
+          <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Negotiate</h1>
+          <p className="text-sm text-slate-400">Set clear spending limits, let your agent negotiate, and review the outcome.</p>
+        </header>
 
-        <section className="bg-slate-900 rounded-lg p-5 space-y-4">
-          <h2 className="text-xl font-semibold">Step 1: Set up the buyer's box</h2>
-          <p className="text-slate-400 text-sm">
-            The box is the most the agent can ever spend. You choose the budget, when a human must
-            approve, and which shops it may pay. Pressing the button again refills the box.
-          </p>
-
-          <div className="flex gap-4">
-            <label className="block flex-1">
-              <span className="text-slate-300">Box budget (₹)</span>
-              <input type="number" value={budgetInput}
-                onChange={(e) => setBudgetInput(Number(e.target.value))}
-                className="mt-1 w-full bg-slate-800 border border-slate-700 rounded px-3 py-2" />
-            </label>
-            <label className="block flex-1">
-              <span className="text-slate-300">Auto-approve up to (₹)</span>
-              <input type="number" value={approvalInput}
-                onChange={(e) => setApprovalInput(Number(e.target.value))}
-                className="mt-1 w-full bg-slate-800 border border-slate-700 rounded px-3 py-2" />
-            </label>
-          </div>
-
-          <div>
-            <span className="text-slate-300">Shops this box may pay</span>
-            <div className="flex gap-6 mt-2">
-              {SHOPS.map((s) => (
-                <label key={s} className="flex items-center gap-2">
-                  <input type="checkbox" checked={!!shops[s]}
-                    onChange={(e) => setShops({ ...shops, [s]: e.target.checked })} />
-                  <span className="font-mono">{s}</span>
-                </label>
-              ))}
-            </div>
-            <p className="text-slate-500 text-xs mt-1">
-              The demo cab is sold by shop_a. Untick it to see the payment get blocked.
-            </p>
-          </div>
-
-          <button onClick={doSetup} className="bg-blue-600 hover:bg-blue-500 px-4 py-2 rounded font-semibold">
-            Create box and agent
-          </button>
-          {setup && (
-            <div className="text-sm text-slate-300">
-              Ready: agent <span className="font-mono">{setup.agent_id}</span> · box{" "}
-              <span className="font-mono">{setup.box_id}</span>
-            </div>
-          )}
-          {error && <p className="text-red-400 text-sm">{error}</p>}
-        </section>
-
-        <section className="bg-slate-900 rounded-lg p-5 space-y-4">
-          <h2 className="text-xl font-semibold">Step 2: The agent negotiates</h2>
-
-          {box && (
-            <div className="space-y-1">
-              <div className="flex justify-between text-sm text-slate-300">
-                <span>Box money left</span>
-                <span className="font-mono">₹{box.remaining} of ₹{box.budget}</span>
-              </div>
-              <div className="w-full h-3 bg-slate-800 rounded-full overflow-hidden">
-                <div className={"h-3 rounded-full transition-all duration-700 " + meterColor}
-                  style={{ width: pct + "%" }} />
-              </div>
-              <div className="text-xs text-slate-500">
-                Auto-approves up to ₹{box.approval_above} · may pay: {box.merchants.join(", ")}
-              </div>
-            </div>
-          )}
-
-          <label className="block">
-            <span className="text-slate-300">Service to buy</span>
-            <select value={serviceId} onChange={(e) => setServiceId(e.target.value)}
-              className="mt-1 w-full bg-slate-800 border border-slate-700 rounded px-3 py-2">
-              {services.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name} · listed ₹{s.list_price} · {s.strategy} seller
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="flex items-center gap-4">
-            <label className="text-slate-300">Most the agent may pay: ₹</label>
-            <input
-              type="number"
-              value={maxPrice}
-              onChange={(e) => setMaxPrice(Number(e.target.value))}
-              className="bg-slate-800 border border-slate-700 rounded px-3 py-2 w-28"
-            />
-            <button
-              onClick={negotiate}
-              disabled={!setup || busy || !serviceId}
-              className="bg-green-600 hover:bg-green-500 disabled:opacity-40 px-4 py-2 rounded font-semibold"
-            >
-              Start negotiation
-            </button>
-          </div>
-          {limitedByBox && (
-            <p className="text-yellow-400 text-sm">
-              The box only has ₹{box.remaining} left, so the agent can spend at most that.
-            </p>
-          )}
-          {!setup && <p className="text-yellow-500 text-sm">Do step 1 first.</p>}
-        </section>
-
-        {result && rounds.length > 0 && (
-          <section className="bg-slate-900 rounded-lg p-5 space-y-2">
-            <h2 className="text-xl font-semibold">Live balance</h2>
-            <svg viewBox="0 0 600 230" className="w-full">
-              <line x1="300" y1="60" x2="300" y2="205" stroke="#475569" strokeWidth="6" />
-              <rect x="240" y="205" width="120" height="10" rx="5" fill="#475569" />
-              <circle cx="300" cy="60" r="9" fill={beamColor} />
-
-              <g style={{ transform: "rotate(" + angle + "deg)", transformOrigin: "300px 60px", transition: "transform 0.7s ease-in-out" }}>
-                <line x1={300 - L} y1="60" x2={300 + L} y2="60" stroke={beamColor} strokeWidth="7" strokeLinecap="round" />
-              </g>
-
-              <g style={{ transform: "translate(" + lx + "px," + ly + "px)", transition: "transform 0.7s ease-in-out" }}>
-                <line x1="0" y1="0" x2="-48" y2="62" stroke="#94a3b8" strokeWidth="2" />
-                <line x1="0" y1="0" x2="48" y2="62" stroke="#94a3b8" strokeWidth="2" />
-                <rect x="-58" y="62" width="116" height="12" rx="6" fill="#f87171" />
-                <text x="0" y="98" textAnchor="middle" fill="#fca5a5" fontSize="15" fontWeight="600">
-                  {sellerVal !== undefined ? "Seller ₹" + sellerVal : "Seller"}
-                </text>
-              </g>
-
-              <g style={{ transform: "translate(" + rx + "px," + ry + "px)", transition: "transform 0.7s ease-in-out" }}>
-                <line x1="0" y1="0" x2="-48" y2="62" stroke="#94a3b8" strokeWidth="2" />
-                <line x1="0" y1="0" x2="48" y2="62" stroke="#94a3b8" strokeWidth="2" />
-                <rect x="-58" y="62" width="116" height="12" rx="6" fill="#4ade80" />
-                <text x="0" y="98" textAnchor="middle" fill="#86efac" fontSize="15" fontWeight="600">
-                  {buyerVal !== undefined ? "Buyer ₹" + buyerVal : "Buyer"}
-                </text>
-              </g>
-            </svg>
-            <p className="text-center text-sm text-slate-400">
-              {dealt
-                ? "Balanced: both sides agreed at ₹" + result.price
-                : finished
-                ? "The scale never balanced"
-                : "The beam tilts toward the higher number and levels out as the gap closes"}
-            </p>
-          </section>
-        )}
-
-        {result && rounds.length > 0 && (
-          <section className="bg-slate-900 rounded-lg p-5 space-y-2">
-            <h2 className="text-xl font-semibold">Price graph</h2>
-            <svg viewBox={"0 0 " + W + " " + H} className="w-full">
-              {ticks.map((t, k) => (
-                <g key={k}>
-                  <line x1={padL} y1={gy(t)} x2={W - padR} y2={gy(t)} stroke="#1e293b" strokeWidth="1" />
-                  <text x={padL - 8} y={gy(t) + 4} textAnchor="end" fill="#64748b" fontSize="11">
-                    ₹{Math.round(t)}
-                  </text>
-                </g>
-              ))}
-              {[0, 1, 2, 3, 4].map((i) => (
-                <text key={i} x={gx(i)} y={H - 14} textAnchor="middle" fill="#64748b" fontSize="11">
-                  Round {i + 1}
-                </text>
-              ))}
-
-              {shown > 0 && <polyline points={sellerPts} fill="none" stroke="#f87171" strokeWidth="3" />}
-              {shown > 0 && <polyline points={buyerPts} fill="none" stroke="#4ade80" strokeWidth="3" />}
-
-              {rounds.slice(0, shown).map((r, i) => (
-                <g key={i}>
-                  <circle cx={gx(i)} cy={gy(r.seller_offer)} r="5" fill="#f87171" />
-                  <circle cx={gx(i)} cy={gy(r.buyer_offer)} r="5" fill="#4ade80" />
-                </g>
-              ))}
-
-              {dealt && (
-                <g>
-                  <line x1={padL} y1={gy(result.price)} x2={W - padR} y2={gy(result.price)}
-                    stroke="#facc15" strokeWidth="2" strokeDasharray="6 5" />
-                  <circle cx={gx(lastIdx)} cy={gy(result.price)} r="8" fill="#facc15" />
-                  <text x={W - padR} y={gy(result.price) - 8} textAnchor="end" fill="#facc15" fontSize="13" fontWeight="700">
-                    Deal ₹{result.price}
-                  </text>
-                </g>
-              )}
-            </svg>
-            <div className="flex gap-6 text-sm justify-center">
-              <span className="text-red-300">● Seller asks</span>
-              <span className="text-green-300">● Buyer offers</span>
-              <span className="text-yellow-300">- - Final price</span>
-            </div>
-          </section>
-        )}
-
-        {result && (
-          <section className="space-y-3">
-            <h2 className="text-xl font-semibold">
-              Rounds{result.strategy ? " (" + result.strategy + " seller)" : ""}
-            </h2>
-            {rounds.slice(0, shown).map((r) => (
-              <div key={r.round} className="bg-slate-900 rounded-lg p-4 flex items-center justify-between">
-                <span className="font-semibold">Round {r.round}</span>
-                <span className="text-red-300">Seller asks ₹{r.seller_offer}</span>
-                <span className="text-green-300">Buyer offers ₹{r.buyer_offer}</span>
-              </div>
-            ))}
-
-            {(finished || rounds.length === 0) && result.result === "no_deal" && (
-              <div className="bg-red-950 border border-red-800 rounded-lg p-4 space-y-1">
-                <div>No deal: {result.reason}.</div>
-                {String(result.reason).includes("budget") && (
-                  <div className="text-sm text-red-300">Press "Create box and agent" to refill the box.</div>
-                )}
-              </div>
-            )}
-
-            {result.result === "blocked" && (
-              <div className="bg-red-950 border border-red-800 rounded-lg p-4">
-                Blocked: {result.reason}. If you reset the database, press "Create box and agent" again.
-              </div>
-            )}
-
-            {result.result === "failed" && (
-              <div className="bg-red-950 border border-red-800 rounded-lg p-4">{result.reason}</div>
-            )}
-
-            {dealt && (
-              <div className="bg-slate-900 border-2 border-green-700 rounded-lg p-5 space-y-2">
-                <div className="text-2xl font-bold text-green-400">Deal at ₹{result.price}</div>
+        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
+          <div className="space-y-6">
+            <section className="space-y-5 rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm sm:p-6">
+              <div className="flex items-start gap-3">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-teal-500/10 text-sm font-semibold text-teal-300">1</span>
                 <div>
-                  Payment check:{" "}
-                  <span
-                    className={
-                      "font-mono " +
-                      (pay?.decision === "approved"
-                        ? "text-green-400"
-                        : pay?.decision === "needs_approval"
-                        ? "text-yellow-400"
-                        : "text-red-400")
-                    }
-                  >
-                    {pay?.decision}
-                  </span>{" "}
-                  ({pay?.reason})
+                  <h2 className="text-lg font-semibold">Set up the box</h2>
+                  <p className="mt-1 text-sm leading-6 text-slate-400">
+                    The box is the most the agent can ever spend. You choose the budget, when a human must
+                    approve, and which shops it may pay. Pressing the button again refills the box.
+                  </p>
                 </div>
-                {pay?.decision === "needs_approval" && (
-                  <Link href="/approvals" className="inline-block text-blue-400 underline">
-                    Go to Approvals to decide
-                  </Link>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block">
+                  <span className="text-sm font-medium text-slate-300">Box budget (₹)</span>
+                  <input
+                    type="number"
+                    value={budgetInput}
+                    onChange={(e) => setBudgetInput(Number(e.target.value))}
+                    className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none transition-colors duration-200 placeholder:text-slate-400 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-sm font-medium text-slate-300">Auto-approve up to (₹)</span>
+                  <input
+                    type="number"
+                    value={approvalInput}
+                    onChange={(e) => setApprovalInput(Number(e.target.value))}
+                    className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none transition-colors duration-200 placeholder:text-slate-400 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
+                  />
+                </label>
+              </div>
+
+              <div>
+                <span className="text-sm font-medium text-slate-300">Shops this box may pay</span>
+                <div className="mt-3 flex flex-wrap gap-3">
+                  {SHOPS.map((s) => (
+                    <label key={s} className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-300 transition hover:border-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={!!shops[s]}
+                        onChange={(e) => setShops({ ...shops, [s]: e.target.checked })}
+                        className="accent-teal-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-400"
+                      />
+                      <span className="font-mono text-xs">{s}</span>
+                    </label>
+                  ))}
+                </div>
+                <p className="mt-2 text-xs leading-5 text-slate-400">
+                  The demo cab is sold by shop_a. Untick it to see the payment get blocked.
+                </p>
+              </div>
+
+              <button
+                onClick={doSetup}
+                className="rounded-lg bg-teal-500 px-4 py-2.5 text-sm font-medium text-slate-950 transition-colors duration-200 hover:bg-teal-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-400 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Create box and agent
+              </button>
+              {setup && (
+                <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.06] px-3 py-2.5 text-sm text-slate-300">
+                  <span className="font-medium text-emerald-300">Box ready</span>
+                  <span> · agent </span>
+                  <span className="font-mono text-xs">{setup.agent_id}</span>
+                  <span> · box </span>
+                  <span className="font-mono text-xs">{setup.box_id}</span>
+                </div>
+              )}
+              {error && (
+                <p className="rounded-lg border border-rose-500/20 bg-rose-500/[0.06] px-3 py-2 text-sm text-rose-300">
+                  {error}
+                </p>
+              )}
+            </section>
+
+            <section className="space-y-5 rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm sm:p-6">
+              <div className="flex items-start gap-3">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-teal-500/10 text-sm font-semibold text-teal-300">2</span>
+                <div>
+                  <h2 className="text-lg font-semibold">Negotiate</h2>
+                  <p className="mt-1 text-sm text-slate-400">Choose what the agent should buy and set its price ceiling.</p>
+                </div>
+              </div>
+
+              {box && (
+                <div className="rounded-xl border border-slate-700 bg-slate-950 p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Box money left</p>
+                      <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-100">
+                        ₹{box.remaining}<span className="text-sm font-normal text-slate-400"> / ₹{box.budget}</span>
+                      </p>
+                    </div>
+                    <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-300">
+                      Wallet balance
+                    </span>
+                  </div>
+                  <div className="mt-3 h-3 overflow-hidden rounded-full border border-slate-700 bg-slate-800 p-0.5">
+                    <div
+                      className={"h-full rounded-full transition-all duration-200 " + meterColor}
+                      style={{ width: pct + "%" }}
+                    />
+                  </div>
+                  <div className="mt-2 flex flex-col gap-1 text-xs text-slate-400 sm:flex-row sm:justify-between">
+                    <span>Auto-approves up to ₹{box.approval_above}</span>
+                    <span className="truncate">May pay: {box.merchants.join(", ")}</span>
+                  </div>
+                </div>
+              )}
+              {!box && (
+                <div className="rounded-lg border border-dashed border-slate-700 bg-slate-950/60 px-4 py-3 text-sm text-slate-400">
+                  Create a box in step 1 to see its wallet balance here.
+                </div>
+              )}
+
+              <label className="block">
+                <span className="text-sm font-medium text-slate-300">Service to buy</span>
+                <select
+                  value={serviceId}
+                  onChange={(e) => setServiceId(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none transition-colors duration-200 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
+                >
+                  {services.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} · listed ₹{s.list_price} · {s.strategy} seller
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="space-y-3">
+                <label className="block text-sm font-medium text-slate-300">Maximum price the agent may pay</label>
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="relative">
+                    <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-sm text-slate-400">₹</span>
+                    <input
+                      type="number"
+                      value={maxPrice}
+                      onChange={(e) => setMaxPrice(Number(e.target.value))}
+                      className="w-32 rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-7 pr-3 font-mono text-sm tabular-nums text-slate-100 outline-none transition-colors duration-200 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
+                    />
+                  </div>
+                  <button
+                    onClick={negotiate}
+                    disabled={!setup || busy || !serviceId}
+                    className="inline-flex items-center gap-2 rounded-lg bg-teal-500 px-4 py-2.5 text-sm font-medium text-slate-950 transition-colors duration-200 hover:bg-teal-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {busy && <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-950/30 border-t-slate-950" />}
+                    {busy ? "Negotiating..." : "Start negotiation"}
+                  </button>
+                </div>
+              </div>
+              {limitedByBox && (
+                <p className="rounded-lg border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2 text-sm text-amber-300">
+                  The box only has ₹{box.remaining} left, so the agent can spend at most that.
+                </p>
+              )}
+              {!setup && <p className="text-sm text-amber-300">Set up the box in step 1 to begin.</p>}
+            </section>
+
+            <section className="space-y-4 rounded-xl border border-rose-500/25 bg-rose-500/[0.04] p-5 shadow-sm sm:p-6">
+              <div className="flex items-start gap-3">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-rose-500/20 bg-rose-500/10 text-rose-300">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="h-5 w-5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 3 21 20H3L12 3Z" />
+                    <path d="M12 9v4m0 3h.01" />
+                  </svg>
+                </span>
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-rose-300">Attack simulator</p>
+                  <h2 className="mt-1 text-lg font-semibold text-slate-100">Try to break the rules</h2>
+                  <p className="mt-1 text-sm leading-6 text-slate-400">
+                    Make the agent misbehave on purpose and watch the guard block it. These show up as alerts on
+                    the Dashboard.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={() => tryGuard("key")}
+                  disabled={!box}
+                  className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm font-medium text-rose-200 transition-colors duration-200 hover:bg-rose-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rose-400 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Use a wrong secret key
+                </button>
+                <button
+                  onClick={() => tryGuard("shop")}
+                  disabled={!box}
+                  className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm font-medium text-rose-200 transition-colors duration-200 hover:bg-rose-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rose-400 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Pay a shop not on the list
+                </button>
+                <button
+                  onClick={() => tryGuard("over")}
+                  disabled={!box}
+                  className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm font-medium text-rose-200 transition-colors duration-200 hover:bg-rose-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rose-400 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Spend more than the box has
+                </button>
+              </div>
+              {!box && <p className="text-sm text-amber-300">Set up the box in step 1 to run a simulation.</p>}
+              <div className="space-y-2">
+                {guard.map((g, i) => (
+                  <div key={i} className="flex flex-col justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 p-3 text-sm sm:flex-row sm:items-center">
+                    <span className="text-slate-300">{g.label}</span>
+                    <span className={g.decision === "blocked" ? "font-mono text-rose-300" : "font-mono text-emerald-300"}>
+                      {g.decision} ({g.reason})
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </div>
+
+          <section className="space-y-5 rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm sm:p-6 lg:sticky lg:top-6">
+            <div className="flex items-start gap-3">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-teal-500/10 text-sm font-semibold text-teal-300">3</span>
+              <div>
+                <h2 className="text-lg font-semibold">Result</h2>
+                <p className="mt-1 text-sm text-slate-400">Follow each offer and review the final decision.</p>
+              </div>
+            </div>
+
+            {result && rounds.length > 0 ? (
+              <>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 sm:p-5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-100">Live balance</h3>
+                      <p className="mt-1 text-xs text-slate-400">Seller ask vs. buyer offer</p>
+                    </div>
+                    <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-400 transition-colors duration-200">
+                      {busy ? "LIVE" : dealt ? "BALANCED" : finished ? "COMPLETE" : "IN PROGRESS"}
+                    </span>
+                  </div>
+                  <svg viewBox="0 0 600 230" className="mt-3 w-full overflow-visible">
+                    <line x1="300" y1="60" x2="300" y2="205" stroke="#334155" strokeWidth="7" strokeLinecap="round" />
+                    <rect x="240" y="205" width="120" height="10" rx="5" fill="#334155" />
+                    <circle cx="300" cy="60" r="12" fill={beamColor} opacity="0.12" />
+                    <circle cx="300" cy="60" r="7" fill={beamColor} style={{ transition: "fill 0.25s ease-in-out" }} />
+
+                    <g style={{ transform: "rotate(" + angle + "deg)", transformOrigin: "300px 60px", transition: "transform 0.25s ease-in-out" }}>
+                      <line x1={300 - L} y1="60" x2={300 + L} y2="60" stroke={beamColor} strokeWidth="8" strokeLinecap="round" style={{ transition: "stroke 0.25s ease-in-out" }} />
+                    </g>
+
+                    <g style={{ transform: "translate(" + lx + "px," + ly + "px)", transition: "transform 0.25s ease-in-out" }}>
+                      <line x1="0" y1="0" x2="-48" y2="62" stroke="#64748b" strokeWidth="2" />
+                      <line x1="0" y1="0" x2="48" y2="62" stroke="#64748b" strokeWidth="2" />
+                      <rect x="-58" y="62" width="116" height="12" rx="6" fill="#fb7185" />
+                      <text x="0" y="98" textAnchor="middle" fill="#fda4af" fontSize="15" fontWeight="600">
+                        {sellerVal !== undefined ? "Seller ₹" + sellerVal : "Seller"}
+                      </text>
+                    </g>
+
+                    <g style={{ transform: "translate(" + rx + "px," + ry + "px)", transition: "transform 0.25s ease-in-out" }}>
+                      <line x1="0" y1="0" x2="-48" y2="62" stroke="#64748b" strokeWidth="2" />
+                      <line x1="0" y1="0" x2="48" y2="62" stroke="#64748b" strokeWidth="2" />
+                      <rect x="-58" y="62" width="116" height="12" rx="6" fill="#34d399" />
+                      <text x="0" y="98" textAnchor="middle" fill="#6ee7b7" fontSize="15" fontWeight="600">
+                        {buyerVal !== undefined ? "Buyer ₹" + buyerVal : "Buyer"}
+                      </text>
+                    </g>
+                  </svg>
+                  <p className="text-center text-sm text-slate-400">
+                    {dealt
+                      ? "Balanced: both sides agreed at ₹" + result.price
+                      : finished
+                      ? "The scale never balanced"
+                      : "The beam tilts toward the higher number and levels out as the gap closes"}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 sm:p-5">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-100">Price graph</h3>
+                    <p className="mt-1 text-xs text-slate-400">Offers across negotiation rounds</p>
+                  </div>
+                  <svg viewBox={"0 0 " + W + " " + H} className="mt-3 w-full">
+                    <defs>
+                      <filter id="dealGlow" x="-100%" y="-100%" width="300%" height="300%">
+                        <feGaussianBlur stdDeviation="5" result="blur" />
+                        <feMerge>
+                          <feMergeNode in="blur" />
+                          <feMergeNode in="SourceGraphic" />
+                        </feMerge>
+                      </filter>
+                    </defs>
+                    {ticks.map((t, k) => (
+                      <g key={k}>
+                        <line x1={padL} y1={gy(t)} x2={W - padR} y2={gy(t)} stroke="#334155" strokeWidth="1" />
+                        <text x={padL - 8} y={gy(t) + 4} textAnchor="end" fill="#94a3b8" fontSize="11">
+                          ₹{Math.round(t)}
+                        </text>
+                      </g>
+                    ))}
+                    {[0, 1, 2, 3, 4].map((i) => (
+                      <text key={i} x={gx(i)} y={H - 14} textAnchor="middle" fill="#94a3b8" fontSize="11">
+                        Round {i + 1}
+                      </text>
+                    ))}
+
+                    {shown > 0 && <polyline points={sellerPts} fill="none" stroke="#fb7185" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />}
+                    {shown > 0 && <polyline points={buyerPts} fill="none" stroke="#34d399" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />}
+
+                    {rounds.slice(0, shown).map((r, i) => (
+                      <g key={i}>
+                        <circle cx={gx(i)} cy={gy(r.seller_offer)} r="5" fill="#fb7185" stroke="#0f172a" strokeWidth="2" />
+                        <circle cx={gx(i)} cy={gy(r.buyer_offer)} r="5" fill="#34d399" stroke="#0f172a" strokeWidth="2" />
+                      </g>
+                    ))}
+
+                    {dealt && (
+                      <g>
+                        <line x1={padL} y1={gy(result.price)} x2={W - padR} y2={gy(result.price)}
+                          stroke="#fbbf24" strokeWidth="2" strokeDasharray="6 5" opacity="0.8" />
+                        <circle cx={gx(lastIdx)} cy={gy(result.price)} r="11" fill="#fbbf24" opacity="0.14" />
+                        <circle cx={gx(lastIdx)} cy={gy(result.price)} r="6" fill="#fbbf24" filter="url(#dealGlow)" />
+                        <rect x={W - padR - 94} y={gy(result.price) - 28} width="94" height="22" rx="11" fill="#78350f" opacity="0.72" />
+                        <text x={W - padR - 47} y={gy(result.price) - 13} textAnchor="middle" fill="#fde68a" fontSize="11" fontWeight="700">
+                          Deal ₹{result.price}
+                        </text>
+                      </g>
+                    )}
+                  </svg>
+                  <div className="flex flex-wrap justify-center gap-x-5 gap-y-2 text-xs">
+                    <span className="inline-flex items-center gap-2 text-rose-300"><span className="h-2 w-2 rounded-full bg-rose-400" />Seller asks</span>
+                    <span className="inline-flex items-center gap-2 text-emerald-300"><span className="h-2 w-2 rounded-full bg-emerald-400" />Buyer offers</span>
+                    <span className="inline-flex items-center gap-2 text-amber-300"><span className="w-4 border-t border-dashed border-amber-400" />Final price</span>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="rounded-xl border border-dashed border-slate-700 bg-slate-950/60 px-5 py-10 text-center">
+                <span className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-slate-700 bg-slate-900 text-slate-400">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="h-5 w-5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M4 18h16M6 15l4-5 3 3 5-7" />
+                    <circle cx="18" cy="6" r="1" />
+                  </svg>
+                </span>
+                <p className="mt-3 text-sm font-medium text-slate-200">{result ? "No rounds to visualize" : "Your result will appear here"}</p>
+                <p className="mt-1 text-sm text-slate-400">
+                  {result ? "Review the decision below." : "Complete steps 1 and 2 to watch offers move in real time."}
+                </p>
+              </div>
+            )}
+
+            {result && (
+              <div className="space-y-4">
+                {rounds.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-sm font-semibold text-slate-200">
+                      Negotiation rounds{result.strategy ? " · " + result.strategy + " seller" : ""}
+                    </h3>
+                    {rounds.slice(0, shown).map((r) => (
+                      <div key={r.round} className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-slate-950 p-3 text-sm sm:grid-cols-[auto_1fr_1fr] sm:items-center sm:gap-4">
+                        <span className="font-medium text-slate-200">Round {r.round}</span>
+                        <span className="text-rose-300">Seller asks ₹{r.seller_offer}</span>
+                        <span className="text-emerald-300 sm:text-right">Buyer offers ₹{r.buyer_offer}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {(finished || rounds.length === 0) && result.result === "no_deal" && (
+                  <div className="space-y-2 rounded-xl border border-rose-500/30 bg-rose-500/[0.07] p-5 transition-colors duration-200">
+                    <div className="flex items-start gap-3">
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-500/10 text-rose-300">
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="h-5 w-5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                          <path d="m7 7 10 10M17 7 7 17" />
+                        </svg>
+                      </span>
+                      <div>
+                        <p className="text-lg font-semibold text-rose-200">No deal</p>
+                        <p className="mt-1 text-sm text-rose-200/80">{result.reason}.</p>
+                      </div>
+                    </div>
+                    {String(result.reason).includes("budget") && (
+                      <div className="border-t border-rose-500/15 pt-3 text-sm text-rose-200/70">Press &quot;Create box and agent&quot; to refill the box.</div>
+                    )}
+                  </div>
+                )}
+
+                {result.result === "blocked" && (
+                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/[0.07] p-5 text-sm leading-6 text-rose-200">
+                    <span className="font-semibold">Blocked:</span> {result.reason}. If you reset the database, press &quot;Create box and agent&quot; again.
+                  </div>
+                )}
+
+                {result.result === "failed" && (
+                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/[0.07] p-5 text-sm text-rose-200">{result.reason}</div>
+                )}
+
+                {dealt && (
+                  <div className={
+                    "space-y-3 rounded-xl border p-5 shadow-sm transition-colors duration-200 " +
+                    (pay?.decision === "needs_approval"
+                      ? "border-amber-500/30 bg-amber-500/[0.07]"
+                      : pay?.decision === "approved"
+                      ? "border-emerald-500/30 bg-emerald-500/[0.07]"
+                      : "border-rose-500/30 bg-rose-500/[0.07]")
+                  }>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className={"text-xs font-semibold uppercase tracking-wider " + (pay?.decision === "needs_approval" ? "text-amber-300" : pay?.decision === "approved" ? "text-emerald-300" : "text-rose-300")}>
+                          {pay?.decision === "needs_approval" ? "Human review required" : "Negotiation complete"}
+                        </p>
+                        <div className={"mt-1 text-2xl font-semibold tracking-tight " + (pay?.decision === "needs_approval" ? "text-amber-200" : pay?.decision === "approved" ? "text-emerald-200" : "text-rose-200")}>
+                          {pay?.decision === "needs_approval" ? "Deal needs approval" : "Deal at ₹" + result.price}
+                        </div>
+                      </div>
+                      <span className={"rounded-full px-3 py-1.5 font-mono text-xs font-semibold transition-colors duration-200 " + (pay?.decision === "needs_approval" ? "bg-amber-500/10 text-amber-200" : pay?.decision === "approved" ? "bg-emerald-500/10 text-emerald-200" : "bg-rose-500/10 text-rose-200")}>
+                        ₹{result.price}
+                      </span>
+                    </div>
+                    <div className="border-t border-current/10 pt-3 text-sm text-slate-300">
+                      Payment check:{" "}
+                      <span
+                        className={
+                          "font-mono font-medium " +
+                          (pay?.decision === "approved"
+                            ? "text-emerald-300"
+                            : pay?.decision === "needs_approval"
+                            ? "text-amber-300"
+                            : "text-rose-300")
+                        }
+                      >
+                        {pay?.decision}
+                      </span>{" "}
+                      <span className="text-slate-400">({pay?.reason})</span>
+                    </div>
+                    {pay?.decision === "needs_approval" && (
+                      <Link href="/approvals" className="inline-flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm font-medium text-amber-200 transition-colors duration-200 hover:bg-amber-500/15 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-300">
+                        Go to Approvals to decide
+                        <span aria-hidden="true">→</span>
+                      </Link>
+                    )}
+                  </div>
+                )}
+
+                {busy && (
+                  <p className="rounded-lg border border-teal-500/20 bg-teal-500/[0.05] px-3 py-2 text-sm text-teal-200">
+                    Offers are updating. The result will appear when the negotiation finishes.
+                  </p>
                 )}
               </div>
             )}
           </section>
-        )}
-
-        <section className="bg-slate-900 rounded-lg p-5 space-y-3">
-          <h2 className="text-xl font-semibold">Try to break the rules</h2>
-          <p className="text-slate-400 text-sm">
-            Make the agent misbehave on purpose and watch the guard block it. These show up as alerts on
-            the Dashboard.
-          </p>
-          <div className="flex flex-wrap gap-3">
-            <button onClick={() => tryGuard("key")} disabled={!box}
-              className="bg-red-700 hover:bg-red-600 disabled:opacity-40 px-3 py-2 rounded text-sm font-semibold">
-              Use a wrong secret key
-            </button>
-            <button onClick={() => tryGuard("shop")} disabled={!box}
-              className="bg-red-700 hover:bg-red-600 disabled:opacity-40 px-3 py-2 rounded text-sm font-semibold">
-              Pay a shop not on the list
-            </button>
-            <button onClick={() => tryGuard("over")} disabled={!box}
-              className="bg-red-700 hover:bg-red-600 disabled:opacity-40 px-3 py-2 rounded text-sm font-semibold">
-              Spend more than the box has
-            </button>
-          </div>
-          {!box && <p className="text-yellow-500 text-sm">Do step 1 first.</p>}
-          <div className="space-y-2">
-            {guard.map((g, i) => (
-              <div key={i} className="bg-slate-950 rounded p-3 flex justify-between gap-4 text-sm">
-                <span className="text-slate-300">{g.label}</span>
-                <span className={g.decision === "blocked" ? "text-red-400 font-mono" : "text-green-400 font-mono"}>
-                  {g.decision} ({g.reason})
-                </span>
-              </div>
-            ))}
-          </div>
-        </section>
+        </div>
       </div>
     </main>
   );
